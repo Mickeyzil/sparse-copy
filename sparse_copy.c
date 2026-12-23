@@ -47,6 +47,22 @@ static int validate_source(const char *source_file,struct stat *source_stat);
 
 static int check_same_file(const struct stat *source_stat,const char *destination_file);
 
+static int write_text(int fd, const char *message);
+
+static int confirm_overwrite(const char *destination_file);
+
+static int prepare_destination(const char *destination_file,
+    const struct stat *source_stat,
+    int *destination_fd
+);
+
+static int write_all(int fd,const void *buffer,size_t count);
+
+static int copy_basic(int src_fd,int dst_fd,
+    unsigned char *buffer,
+    size_t buffer_size
+);
+
 /* ==================== Main Function ==================== */
 
 int main(int argc, char *argv[])
@@ -70,7 +86,6 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    /* Prevent self-overwriting. */
     if (check_same_file(
             &source_stat,
             config.destination_file) != 0)
@@ -79,52 +94,71 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    if (close_checked(src_fd) != 0)
+    /* Allocate the copy buffer. */
+    unsigned char *buffer = malloc(config.buffer_size);
+
+    if (buffer == NULL)
     {
+        print_system_error("Error allocating buffer");
+        close_checked(src_fd);
         return 1;
     }
 
-    return 0;
+    /* Prepare the destination file. */
+    int dst_fd;
+
+    int result = prepare_destination(
+        config.destination_file,
+        &source_stat,
+        &dst_fd
+    );
+
+    if (result <= 0)
+    {
+        free(buffer);
+
+        int close_result = close_checked(src_fd);
+
+        if (result == -1 || close_result != 0)
+        {
+            return 1;
+        }
+
+        return 0;
+    }
+
+    /* Execute the copy operation. */
+    int status = copy_basic(
+        src_fd,
+        dst_fd,
+        buffer,
+        config.buffer_size
+    );
+
+    /* Release all allocated resources. */
+    free(buffer);
+
+    if (close_checked(dst_fd) != 0)
+    {
+        status = 1;
+    }
+
+    if (close_checked(src_fd) != 0)
+    {
+        status = 1;
+    }
+
+    return status;
 }
 
 /* ==================== Function Implementations ==================== */
 
 /*
- * Write a complete error message to standard error.
- * Handle partial writes and interrupted system calls.
+ * Write an error message to standard error.
  */
 static int print_error(const char *message)
 {
-    size_t remaining = strlen(message);
-
-    while (remaining > 0)
-    {
-        ssize_t written = write(
-            STDERR_FILENO,
-            message,
-            remaining
-        );
-
-        if (written < 0)
-        {
-            if (errno == EINTR)
-            {
-                continue;
-            }
-
-            return 1;
-        }
-
-        if (written == 0)
-        {
-            return 1;
-        }
-
-        message += written;
-        remaining -= (size_t)written;
-    }
-
-    return 0;
+    return write_text(STDERR_FILENO, message);
 }
 
 /*
@@ -315,6 +349,297 @@ static int check_same_file(const struct stat *source_stat,const char *destinatio
         );
 
         return 1;
+    }
+
+    return 0;
+}
+
+/*
+ * Write a complete text message to a file descriptor.
+ * Handle partial writes and EINTR.
+ */
+static int write_text(int fd, const char *message)
+{
+    return write_all(fd, message, strlen(message));
+}
+
+/*
+ * Check whether the destination exists and request
+ * confirmation before overwriting it.
+ *
+ * Return 1 to continue, 0 to abort, or -1 on error.
+ */
+static int confirm_overwrite(const char *destination_file)
+{
+    /* Ask for confirmation until valid input is received. */
+    while (1)
+    {
+        if (write_text(STDOUT_FILENO, "Destination file '") != 0 ||
+            write_text(STDOUT_FILENO, destination_file) != 0 ||
+            write_text(
+                STDOUT_FILENO,
+                "' already exists. Copying will overwrite its contents.\n"
+                "Do you want to continue? (y/n): "
+            ) != 0)
+        {
+            print_system_error("Error writing confirmation prompt");
+            return -1;
+        }
+
+        char answer = '\0';
+        int count = 0;
+
+        /* Read one complete input line. */
+        while (1)
+        {
+            char ch;
+
+            ssize_t result = read(STDIN_FILENO, &ch, 1);
+
+            if (result == -1)
+            {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+
+                print_system_error("Error reading user input");
+                return -1;
+            }
+
+            if (result == 0)
+            {
+                /* EOF: abort safely without overwriting. */
+                if (write_text(
+                        STDOUT_FILENO,
+                        "Copy operation aborted by user.\n"
+                    ) != 0)
+                {
+                    print_system_error("Error writing abort message");
+                    return -1;
+                }
+
+                return 0;
+            }
+
+            if (ch == '\n')
+            {
+                break;
+            }
+
+            if (count == 0)
+            {
+                answer = ch;
+            }
+
+            if (count < 2)
+            {
+                count++;
+            }
+        }
+
+        /* Accept only a single valid character. */
+        if (count == 1)
+        {
+            if (answer == 'y' || answer == 'Y')
+            {
+                return 1;
+            }
+
+            if (answer == 'n' || answer == 'N')
+            {
+                if (write_text(
+                        STDOUT_FILENO,
+                        "Copy operation aborted by user.\n"
+                    ) != 0)
+                {
+                    print_system_error("Error writing abort message");
+                    return -1;
+                }
+
+                return 0;
+            }
+        }
+
+        /* Invalid input: repeat the confirmation prompt. */
+    }
+}
+
+/*
+ * Prepare the destination file safely.
+ *
+ * Return 1 on success, 0 on user cancellation,
+ * or -1 on error.
+ */
+static int prepare_destination(const char *destination_file,
+    const struct stat *source_stat,int *destination_fd)
+{
+    struct stat destination_stat;
+
+    /* Destination does not exist. */
+    if (stat(destination_file, &destination_stat) == -1)
+    {
+        if (errno != ENOENT)
+        {
+            print_system_error("Error checking destination file");
+            return -1;
+        }
+
+        int fd = open(
+            destination_file,
+            O_WRONLY | O_CREAT | O_EXCL,
+            0600
+        );
+
+        if (fd == -1)
+        {
+            print_system_error("Error creating destination file");
+            return -1;
+        }
+
+        *destination_fd = fd;
+        return 1;
+    }
+
+    /* Reject unsupported destination types. */
+    if (!S_ISREG(destination_stat.st_mode))
+    {
+        print_error("Error: destination is not a regular file.\n");
+        return -1;
+    }
+
+    /* Ask before overwriting an existing file. */
+    int confirmation = confirm_overwrite(destination_file);
+
+    if (confirmation <= 0)
+    {
+        return confirmation;
+    }
+
+    /* Open without truncating the existing contents. */
+    int fd = open(
+        destination_file,
+        O_WRONLY | O_NONBLOCK
+    );
+
+    if (fd == -1)
+    {
+        print_system_error("Error opening destination file");
+        return -1;
+    }
+
+    struct stat opened_stat;
+
+    if (fstat(fd, &opened_stat) == -1)
+    {
+        print_system_error("Error checking opened destination");
+        close_checked(fd);
+        return -1;
+    }
+
+    /* Prevent overwriting an unexpected file. */
+    if (!S_ISREG(opened_stat.st_mode) ||
+        opened_stat.st_ino != destination_stat.st_ino ||
+        opened_stat.st_dev != destination_stat.st_dev ||
+        (opened_stat.st_ino == source_stat->st_ino &&
+         opened_stat.st_dev == source_stat->st_dev))
+    {
+        print_error(
+            "Error: destination changed or refers "
+            "to the source file.\n"
+        );
+
+        close_checked(fd);
+        return -1;
+    }
+
+    /* Truncate only after successful validation. */
+    if (ftruncate(fd, 0) == -1)
+    {
+        print_system_error("Error truncating destination file");
+        close_checked(fd);
+        return -1;
+    }
+
+    *destination_fd = fd;
+
+    return 1;
+}
+
+/*
+ * Write all requested bytes to a file descriptor.
+ * Handle partial writes and EINTR.
+ */
+static int write_all(int fd,const void *buffer,size_t count)
+{
+    const unsigned char *data = buffer;
+
+    while (count > 0)
+    {
+        ssize_t written = write(fd, data, count);
+
+        if (written < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+
+            return 1;
+        }
+
+        if (written == 0)
+        {
+            errno = EIO;
+            return 1;
+        }
+
+        data += written;
+        count -= (size_t)written;
+    }
+
+    return 0;
+}
+
+/*
+ * Copy the source file using buffered reads and writes.
+ * Sparse-file logic will be added in the next stage.
+ */
+static int copy_basic(int src_fd,int dst_fd,
+    unsigned char *buffer,size_t buffer_size)
+{
+    while (1)
+    {
+        ssize_t bytes_read = read(
+            src_fd,
+            buffer,
+            buffer_size
+        );
+
+        if (bytes_read == -1)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+
+            print_system_error("Error reading source file");
+            return 1;
+        }
+
+        if (bytes_read == 0)
+        {
+            break;
+        }
+
+        if (write_all(
+                dst_fd,
+                buffer,
+                (size_t)bytes_read) != 0)
+        {
+            print_system_error("Error writing destination file");
+            return 1;
+        }
     }
 
     return 0;
