@@ -45,19 +45,19 @@ static int parse_arguments(int argc, char *argv[],CopyConfig *config);
 
 static int validate_source(const char *source_file,struct stat *source_stat);
 
+static int check_same_file(const struct stat *source_stat,const char *destination_file);
+
 /* ==================== Main Function ==================== */
 
 int main(int argc, char *argv[])
 {
     CopyConfig config;
 
-    /* Validate and initialize command-line arguments. */
     if (parse_arguments(argc, argv, &config) != 0)
     {
         return 1;
     }
 
-    /* Open and validate the source file. */
     struct stat source_stat;
 
     int src_fd = validate_source(
@@ -70,9 +70,15 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    /* Close the source file.
-     * The copy operation will be added in later stages.
-     */
+    /* Prevent self-overwriting. */
+    if (check_same_file(
+            &source_stat,
+            config.destination_file) != 0)
+    {
+        close_checked(src_fd);
+        return 1;
+    }
+
     if (close_checked(src_fd) != 0)
     {
         return 1;
@@ -276,4 +282,40 @@ static int validate_source(const char *source_file,struct stat *source_stat)
     }
 
     return src_fd;
+}
+
+/*
+ * Prevent self-overwriting by comparing
+ * the source and destination inode and device IDs.
+ */
+static int check_same_file(const struct stat *source_stat,const char *destination_file)
+{
+    struct stat destination_stat;
+
+    if (stat(destination_file, &destination_stat) == -1)
+    {
+        if (errno == ENOENT)
+        {
+            return 0;
+        }
+
+        print_system_error(
+            "Error checking destination file"
+        );
+
+        return 1;
+    }
+
+    if (source_stat->st_ino == destination_stat.st_ino &&
+        source_stat->st_dev == destination_stat.st_dev)
+    {
+        print_error(
+            "Error: source and destination "
+            "refer to the same file.\n"
+        );
+
+        return 1;
+    }
+
+    return 0;
 }
