@@ -58,10 +58,14 @@ static int prepare_destination(const char *destination_file,
 
 static int write_all(int fd,const void *buffer,size_t count);
 
-static int copy_basic(int src_fd,int dst_fd,
+static int is_sparse_byte(unsigned char byte);
+
+static int copy_sparse(int src_fd,int dst_fd,
     unsigned char *buffer,
     size_t buffer_size
 );
+
+static int preserve_permissions(int dst_fd,const struct stat *source_stat);
 
 /* ==================== Main Function ==================== */
 
@@ -127,13 +131,22 @@ int main(int argc, char *argv[])
         return 0;
     }
 
-    /* Execute the copy operation. */
-    int status = copy_basic(
+    /* Execute the sparse copy operation. */
+    int status = copy_sparse(
         src_fd,
         dst_fd,
         buffer,
         config.buffer_size
     );
+
+    /* Preserve permissions after a successful copy. */
+    if (status == 0)
+    {
+        if (preserve_permissions(dst_fd, &source_stat) != 0)
+        {
+            status = 1;
+        }
+    }
 
     /* Release all allocated resources. */
     free(buffer);
@@ -152,6 +165,15 @@ int main(int argc, char *argv[])
 }
 
 /* ==================== Function Implementations ==================== */
+
+/*
+ * Identify a byte that can be represented
+ * as part of a sparse-file hole.
+ */
+static int is_sparse_byte(unsigned char byte)
+{
+    return byte == '0' || byte == '\0';
+}
 
 /*
  * Write an error message to standard error.
@@ -601,21 +623,30 @@ static int write_all(int fd,const void *buffer,size_t count)
     return 0;
 }
 
+
 /*
- * Copy the source file using buffered reads and writes.
- * Sparse-file logic will be added in the next stage.
+ * Copy the source file using sparse-file techniques.
+ *
+ * Consecutive zero bytes are skipped using lseek().
+ * Consecutive data bytes are written using write_all().
+ *
+ * Return 0 on success or 1 on failure.
  */
-static int copy_basic(int src_fd,int dst_fd,
+static int copy_sparse(int src_fd,int dst_fd,
     unsigned char *buffer,size_t buffer_size)
 {
+    off_t total_bytes_read = 0;
+
     while (1)
     {
+        /* Read the next buffer from the source file. */
         ssize_t bytes_read = read(
             src_fd,
             buffer,
             buffer_size
         );
 
+        /* Handle read errors and interrupted calls. */
         if (bytes_read == -1)
         {
             if (errno == EINTR)
@@ -627,19 +658,97 @@ static int copy_basic(int src_fd,int dst_fd,
             return 1;
         }
 
+        /* End of source file. */
         if (bytes_read == 0)
         {
             break;
         }
 
-        if (write_all(
-                dst_fd,
-                buffer,
-                (size_t)bytes_read) != 0)
+        /* Track the logical size of the source data. */
+        total_bytes_read += (off_t)bytes_read;
+
+        size_t i = 0;
+        size_t length = (size_t)bytes_read;
+
+        /* Scan consecutive runs inside the buffer. */
+        while (i < length)
         {
-            print_system_error("Error writing destination file");
-            return 1;
+            size_t start = i;
+            int sparse = is_sparse_byte(buffer[i]);
+
+            /* Find the end of the current run. */
+            while (i < length &&
+                   is_sparse_byte(buffer[i]) == sparse)
+            {
+                i++;
+            }
+
+            size_t run_length = i - start;
+
+            if (sparse)
+            {
+                /* Skip zero bytes without writing them. */
+                if (lseek(
+                        dst_fd,
+                        (off_t)run_length,
+                        SEEK_CUR
+                    ) == (off_t)-1)
+                {
+                    print_system_error(
+                        "Error seeking destination file"
+                    );
+
+                    return 1;
+                }
+            }
+            else
+            {
+                /* Write the complete data run. */
+                if (write_all(
+                        dst_fd,
+                        buffer + start,
+                        run_length
+                    ) != 0)
+                {
+                    print_system_error(
+                        "Error writing destination file"
+                    );
+
+                    return 1;
+                }
+            }
         }
+    }
+
+    /* Preserve the final logical size,
+     * including any trailing hole.
+     */
+    if (ftruncate(dst_fd, total_bytes_read) == -1)
+    {
+        print_system_error("Error setting final file size");
+        return 1;
+    }
+
+    return 0;
+}
+
+/*
+ * Preserve the source file access permissions.
+ */
+static int preserve_permissions(
+    int dst_fd,
+    const struct stat *source_stat)
+{
+    if (fchmod(
+            dst_fd,
+            source_stat->st_mode & 0777
+        ) == -1)
+    {
+        print_system_error(
+            "Error preserving file permissions"
+        );
+
+        return 1;
     }
 
     return 0;
