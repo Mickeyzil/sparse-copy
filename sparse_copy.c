@@ -1,3 +1,16 @@
+/*
+ * Systems Programming - Assignment 1
+ * Program: Sparse File Copy
+ * Author: Mickey Zilberman
+ *
+ * Copies regular files using Linux system calls while
+ * representing runs of ASCII zeros and binary zeros
+ * as sparse file holes.
+ *
+ * The program preserves the logical file size and
+ * access permissions, supports configurable buffer
+ * sizes, and prevents accidental self-overwriting.
+ */
 
 #define _POSIX_C_SOURCE 200809L
 
@@ -284,6 +297,15 @@ static int parse_arguments(int argc,char *argv[],CopyConfig *config)
     config->destination_file = DEFAULT_DESTINATION_FILE;
     config->buffer_size = DEFAULT_BUFFER_SIZE;
 
+    /*
+     * When only one optional argument is provided,
+     * interpret a digit-only string as a buffer size.
+     * Otherwise, interpret it as the destination path.
+     *
+     * When both optional arguments are omitted,
+     * use the predefined destination and buffer size.
+     */
+
     if (argc == 3)
     {
         if (is_numeric(argv[2]))
@@ -315,6 +337,11 @@ static int parse_arguments(int argc,char *argv[],CopyConfig *config)
  */
 static int validate_source(const char *source_file,struct stat *source_stat)
 {
+    /*
+     * O_RDONLY opens the source for reading only.
+     * O_NONBLOCK avoids waiting for a FIFO peer before
+     * validating the file type with fstat and S_ISREG.
+     */
     int src_fd = open(source_file, O_RDONLY | O_NONBLOCK);
 
     if (src_fd == -1)
@@ -323,6 +350,10 @@ static int validate_source(const char *source_file,struct stat *source_stat)
         return -1;
     }
 
+    /*
+     * Retrieve metadata from the opened descriptor. The
+     * following S_ISREG check rejects non-regular files.
+     */
     if (fstat(src_fd, source_stat) == -1)
     {
         print_system_error("Error reading source file attributes");
@@ -361,6 +392,15 @@ static int check_same_file(const struct stat *source_stat,const char *destinatio
 
         return 1;
     }
+
+    /*
+     * The combination of device ID and inode number
+     * identifies a file within the system.
+     *
+     * Comparing both values prevents self-overwriting,
+     * including access through hard links, symbolic links,
+     * and different paths referring to the same file.
+     */
 
     if (source_stat->st_ino == destination_stat.st_ino &&
         source_stat->st_dev == destination_stat.st_dev)
@@ -498,7 +538,7 @@ static int prepare_destination(const char *destination_file,
 {
     struct stat destination_stat;
 
-    /* Destination does not exist. */
+    /* Check whether the destination exists. ENOENT allows creation. */
     if (stat(destination_file, &destination_stat) == -1)
     {
         if (errno != ENOENT)
@@ -507,6 +547,15 @@ static int prepare_destination(const char *destination_file,
             return -1;
         }
 
+        /*
+         * O_WRONLY opens the destination for writing.
+         * O_CREAT creates a new file.
+         * O_EXCL prevents overwriting a file that appeared
+         * after the existence check.
+         *
+         * Initially use restrictive permissions (0600).
+         * The source permissions are applied after copying.
+         */
         int fd = open(
             destination_file,
             O_WRONLY | O_CREAT | O_EXCL,
@@ -538,7 +587,15 @@ static int prepare_destination(const char *destination_file,
         return confirmation;
     }
 
-    /* Open without truncating the existing contents. */
+    /*
+     * Open the existing destination without O_TRUNC.
+     *
+     * Immediate truncation could destroy the contents
+     * before verifying the identity of the opened file.
+     *
+     * O_NONBLOCK avoids waiting for a FIFO peer if the
+     * destination has been replaced since the stat check.
+     */
     int fd = open(
         destination_file,
         O_WRONLY | O_NONBLOCK
@@ -575,7 +632,14 @@ static int prepare_destination(const char *destination_file,
         return -1;
     }
 
-    /* Truncate only after successful validation. */
+    /*
+     * Truncate the destination only after overwrite
+     * confirmation and successful file identity validation.
+     *
+     * This separates file opening from the destructive
+     * truncation operation and reduces the risk of
+     * accidental data loss.
+     */
     if (ftruncate(fd, 0) == -1)
     {
         print_system_error("Error truncating destination file");
@@ -596,6 +660,15 @@ static int write_all(int fd,const void *buffer,size_t count)
 {
     const unsigned char *data = buffer;
 
+    /*
+     * A successful write() may transfer fewer bytes
+     * than requested.
+     *
+     * Continue writing the remaining bytes until the
+     * entire data run has been transferred.
+     *
+     * Retry interrupted operations when errno is EINTR.
+     */
     while (count > 0)
     {
         ssize_t written = write(fd, data, count);
@@ -670,7 +743,12 @@ static int copy_sparse(int src_fd,int dst_fd,
         size_t i = 0;
         size_t length = (size_t)bytes_read;
 
-        /* Scan consecutive runs inside the buffer. */
+        /*
+         * Divide the current buffer into consecutive sparse
+         * runs and data runs. Process each complete run with
+         * one seek or a full-write loop instead of issuing
+         * system calls for individual bytes unnecessarily.
+         */
         while (i < length)
         {
             size_t start = i;
@@ -687,7 +765,14 @@ static int copy_sparse(int src_fd,int dst_fd,
 
             if (sparse)
             {
-                /* Skip zero bytes without writing them. */
+                /*
+                 * SEEK_CUR advances the destination file offset
+                 * relative to its current position.
+                 *
+                 * Skipping zero runs instead of writing them allows
+                 * the filesystem to represent unwritten ranges as
+                 * sparse holes when filesystem allocation permits.
+                 */
                 if (lseek(
                         dst_fd,
                         (off_t)run_length,
@@ -720,8 +805,12 @@ static int copy_sparse(int src_fd,int dst_fd,
         }
     }
 
-    /* Preserve the final logical size,
-     * including any trailing hole.
+    /*
+     * Seeking beyond the end of a file does not
+     * automatically increase its logical size.
+     *
+     * Set the exact final size to preserve trailing
+     * zero runs and handle files containing only zeros.
      */
     if (ftruncate(dst_fd, total_bytes_read) == -1)
     {
@@ -739,6 +828,13 @@ static int preserve_permissions(
     int dst_fd,
     const struct stat *source_stat)
 {
+    /*
+     * The 0777 mask extracts the read, write, and execute
+     * permission bits for the owner, group, and others.
+     *
+     * fchmod applies these permissions directly to the
+     * opened destination file descriptor.
+     */
     if (fchmod(
             dst_fd,
             source_stat->st_mode & 0777
